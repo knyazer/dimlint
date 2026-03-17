@@ -1,0 +1,3 @@
+[workspace]
+members = ["lattices", "dimlint"]
+resolver = "3"
