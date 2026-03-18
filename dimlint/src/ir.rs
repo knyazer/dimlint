@@ -33,9 +33,6 @@ pub enum Stmt {
         body: Block,
     },
 
-    /// `while test: body`
-    While { test: Expr, body: Block },
-
     /// `def name(params): body`
     FuncDef {
         name: String,
@@ -51,6 +48,18 @@ pub enum Stmt {
 
     /// `assert test, msg`
     Assert { test: Expr, msg: Option<Expr> },
+
+    /// `global x, y, ...`
+    Global(Vec<String>),
+
+    /// `nonlocal x, y, ...`
+    Nonlocal(Vec<String>),
+
+    /// `break`
+    Break,
+
+    /// `continue`
+    Continue,
 
     /// `pass` / `...` — no-op
     Pass,

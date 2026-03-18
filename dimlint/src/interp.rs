@@ -9,6 +9,19 @@ const MAX_UNROLL: i64 = 10_000;
 pub type Env = HashMap<String, Value>;
 type FuncTable = HashMap<String, FuncDef>;
 
+/// Control flow signal returned by statement/block execution.
+#[derive(Debug, Clone)]
+enum Flow {
+    /// Normal execution continues.
+    Normal,
+    /// `break` was hit — exit the enclosing loop.
+    Break,
+    /// `continue` was hit — skip to next iteration.
+    Continue,
+    /// `return expr` was hit — propagate up to the function boundary.
+    Return(Value),
+}
+
 #[derive(Clone)]
 struct FuncDef {
     params: Params,
@@ -72,7 +85,7 @@ fn exec_block_with_checks(
             }
         }
 
-        exec_stmt(&stmt.node, env, funcs);
+        let flow = exec_stmt(&stmt.node, env, funcs);
 
         // Check assertions on lines covered by this statement
         for line in stmt_start_line..=stmt_end_line {
@@ -82,10 +95,16 @@ fn exec_block_with_checks(
         }
 
         prev_end_line = stmt_end_line;
+
+        match flow {
+            Flow::Normal => {}
+            // At module level these shouldn't happen, but don't crash
+            _ => break,
+        }
     }
 }
 
-fn exec_stmt(stmt: &Stmt, env: &mut Env, funcs: &mut FuncTable) {
+fn exec_stmt(stmt: &Stmt, env: &mut Env, funcs: &mut FuncTable) -> Flow {
     match stmt {
         Stmt::Assign(target, expr) => {
             let val = eval_expr(expr, env, funcs);
@@ -94,34 +113,30 @@ fn exec_stmt(stmt: &Stmt, env: &mut Env, funcs: &mut FuncTable) {
         Stmt::If { test, body, orelse } => {
             let cond = eval_expr(test, env, funcs);
             match is_truthy(&cond) {
-                Some(true) => exec_block(body, env, funcs),
-                Some(false) => exec_block(orelse, env, funcs),
+                Some(true) => return exec_block(body, env, funcs),
+                Some(false) => return exec_block(orelse, env, funcs),
                 None => {
                     let mut env_true = env.clone();
                     let mut env_false = env.clone();
-                    exec_block(body, &mut env_true, funcs);
-                    exec_block(orelse, &mut env_false, funcs);
+                    let flow_true = exec_block(body, &mut env_true, funcs);
+                    let flow_false = exec_block(orelse, &mut env_false, funcs);
                     *env = join_envs(env_true, env_false);
+                    // If either branch signals break/continue/return, propagate.
+                    // For unknown branches, if both signal the same flow we propagate it;
+                    // otherwise fall through as normal (conservative).
+                    match (&flow_true, &flow_false) {
+                        (Flow::Break, Flow::Break) => return Flow::Break,
+                        (Flow::Continue, Flow::Continue) => return Flow::Continue,
+                        (Flow::Return(a), Flow::Return(b)) => {
+                            return Flow::Return(a.clone().join(b.clone()))
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
         Stmt::For { target, iter, body } => {
-            exec_for(target, iter, body, env, funcs);
-        }
-        Stmt::While { test, body } => {
-            for _ in 0..MAX_UNROLL {
-                let cond = eval_expr(test, env, funcs);
-                match is_truthy(&cond) {
-                    Some(false) => break,
-                    Some(true) => exec_block(body, env, funcs),
-                    None => {
-                        let mut env_body = env.clone();
-                        exec_block(body, &mut env_body, funcs);
-                        *env = join_envs(env.clone(), env_body);
-                        break;
-                    }
-                }
-            }
+            return exec_for(target, iter, body, env, funcs);
         }
         Stmt::FuncDef { name, params, body } => {
             funcs.insert(
@@ -132,12 +147,13 @@ fn exec_stmt(stmt: &Stmt, env: &mut Env, funcs: &mut FuncTable) {
                     closure_env: env.clone(),
                 },
             );
-            // Also put a sentinel in env so the name is bound
-            // (not strictly needed but avoids "undefined variable" warnings)
-            env.insert(name.clone(), Value::none());
         }
-        Stmt::Return(_) => {
-            // Handled by exec_func_body
+        Stmt::Return(expr) => {
+            let val = match expr {
+                Some(e) => eval_expr(e, env, funcs),
+                None => Value::none(),
+            };
+            return Flow::Return(val);
         }
         Stmt::ExprStmt(expr) => {
             eval_expr(expr, env, funcs);
@@ -148,30 +164,56 @@ fn exec_stmt(stmt: &Stmt, env: &mut Env, funcs: &mut FuncTable) {
                 eprintln!("assertion failed");
             }
         }
+        Stmt::Global(_) | Stmt::Nonlocal(_) => {
+            panic!("global/nonlocal not yet supported");
+        }
+        Stmt::Break => return Flow::Break,
+        Stmt::Continue => return Flow::Continue,
         Stmt::Pass => {}
     }
+    Flow::Normal
 }
 
-fn exec_block(block: &Block, env: &mut Env, funcs: &mut FuncTable) {
+fn exec_block(block: &Block, env: &mut Env, funcs: &mut FuncTable) -> Flow {
     for stmt in block {
-        exec_stmt(&stmt.node, env, funcs);
+        let flow = exec_stmt(&stmt.node, env, funcs);
+        match flow {
+            Flow::Normal => {}
+            _ => return flow,
+        }
     }
+    Flow::Normal
 }
 
 // ── For loop execution ──────────────────────────────────────────────
 
-fn exec_for(target: &LValue, iter_expr: &Expr, body: &Block, env: &mut Env, funcs: &mut FuncTable) {
-    // Try to extract concrete iteration values from the expression
+fn exec_for(
+    target: &LValue,
+    iter_expr: &Expr,
+    body: &Block,
+    env: &mut Env,
+    funcs: &mut FuncTable,
+) -> Flow {
     if let Some(values) = try_extract_iter(iter_expr, env, funcs) {
         for val in values {
             assign_lvalue(target, val, env);
-            exec_block(body, env, funcs);
+            match exec_block(body, env, funcs) {
+                Flow::Break => break,
+                Flow::Continue => continue,
+                Flow::Return(v) => return Flow::Return(v),
+                Flow::Normal => {}
+            }
         }
     } else {
         // Unknown iteration: assign top to target, execute body once
         assign_lvalue(target, Value::top(), env);
-        exec_block(body, env, funcs);
+        match exec_block(body, env, funcs) {
+            // break/continue inside an unknown-iteration body — absorb them
+            Flow::Break | Flow::Continue | Flow::Normal => {}
+            Flow::Return(v) => return Flow::Return(v),
+        }
     }
+    Flow::Normal
 }
 
 fn try_extract_iter(expr: &Expr, env: &Env, funcs: &FuncTable) -> Option<Vec<Value>> {
@@ -184,13 +226,7 @@ fn try_extract_iter(expr: &Expr, env: &Env, funcs: &FuncTable) -> Option<Vec<Val
             }
             None
         }
-        Expr::Name(name) => {
-            // If the variable holds a value that was previously a range result,
-            // we can't iterate over it since Value doesn't store lists.
-            // For `for y in i:` where `i = range(5)`, we'd need to re-evaluate.
-            // For now, return None (will assign top).
-            None
-        }
+        Expr::Name(_name) => None,
         _ => None,
     }
 }
@@ -255,7 +291,7 @@ fn eval_call(func_expr: &Expr, args: &[CallArg], env: &Env, funcs: &FuncTable) -
                     upper: ExtInt::PosInf,
                 })]);
             }
-            "float" | "str" | "len" => return Value::top(),
+            "float" | "str" | "len" | "globals" | "locals" => return Value::top(),
             "print" => return Value::none(),
             "abs" => {
                 if let Some(CallArg::Positional(e)) = args.first() {
@@ -314,88 +350,10 @@ fn call_user_func(fdef: &FuncDef, args: &[CallArg], caller_env: &Env, funcs: &Fu
 
     // Execute function body
     let mut local_funcs = funcs.clone();
-    exec_func_body(&fdef.body, &mut local_env, &mut local_funcs)
-}
-
-/// Execute a function body, returning the return value.
-fn exec_func_body(block: &Block, env: &mut Env, funcs: &mut FuncTable) -> Value {
-    for stmt in block {
-        match &stmt.node {
-            Stmt::Return(expr) => {
-                return match expr {
-                    Some(e) => eval_expr(e, env, funcs),
-                    None => Value::none(),
-                };
-            }
-            Stmt::If { test, body, orelse } => {
-                let cond = eval_expr(test, env, funcs);
-                match is_truthy(&cond) {
-                    Some(true) => {
-                        if block_may_return(body) {
-                            let result = exec_func_body(body, env, funcs);
-                            if block_has_definite_return(body) {
-                                return result;
-                            }
-                        } else {
-                            exec_block(body, env, funcs);
-                        }
-                    }
-                    Some(false) => {
-                        if block_may_return(orelse) {
-                            let result = exec_func_body(orelse, env, funcs);
-                            if block_has_definite_return(orelse) {
-                                return result;
-                            }
-                        } else {
-                            exec_block(orelse, env, funcs);
-                        }
-                    }
-                    None => {
-                        let mut env_true = env.clone();
-                        let mut env_false = env.clone();
-                        let r1 = exec_func_body(body, &mut env_true, funcs);
-                        let r2 = exec_func_body(orelse, &mut env_false, funcs);
-                        *env = join_envs(env_true, env_false);
-                        let true_returns = block_has_definite_return(body);
-                        let false_returns = block_has_definite_return(orelse);
-                        if true_returns && false_returns {
-                            return r1.join(r2);
-                        } else if true_returns || false_returns {
-                            // One branch returns, one doesn't — join return with continuation
-                            // For now, return the join; not perfectly sound but practical
-                            return r1.join(r2);
-                        }
-                    }
-                }
-            }
-            Stmt::For { target, iter, body } => {
-                exec_for(target, iter, body, env, funcs);
-            }
-            _ => {
-                exec_stmt(&stmt.node, env, funcs);
-            }
-        }
+    match exec_block(&fdef.body, &mut local_env, &mut local_funcs) {
+        Flow::Return(v) => v,
+        _ => Value::none(),
     }
-    Value::none()
-}
-
-fn block_may_return(block: &Block) -> bool {
-    block.iter().any(|s| match &s.node {
-        Stmt::Return(_) => true,
-        Stmt::If { body, orelse, .. } => block_may_return(body) || block_may_return(orelse),
-        Stmt::For { body, .. } => block_may_return(body),
-        _ => false,
-    })
-}
-
-fn block_has_definite_return(block: &Block) -> bool {
-    block.iter().any(|s| match &s.node {
-        Stmt::Return(_) => true,
-        Stmt::If { body, orelse, .. } => {
-            block_has_definite_return(body) && block_has_definite_return(orelse)
-        }
-        _ => false,
-    })
 }
 
 // ── Expression evaluation ───────────────────────────────────────────
@@ -426,7 +384,7 @@ fn eval_expr(expr: &Expr, env: &Env, funcs: &FuncTable) -> Value {
                 BinOp::Mod => Atom::modulo,
                 BinOp::Pow => Atom::pow,
                 BinOp::And => Atom::and,
-                BinOp::Or => Atom::or_op,
+                BinOp::Or => Atom::or,
             };
             l.apply(&r, op_fn)
         }
@@ -464,19 +422,13 @@ fn eval_expr(expr: &Expr, env: &Env, funcs: &FuncTable) -> Value {
 }
 
 fn eval_compare(lhs: &Value, op: CmpOp, rhs: &Value) -> Value {
-    if let (Some(l), Some(r)) = (lhs.as_exact_int(), rhs.as_exact_int()) {
-        let result = match op {
-            CmpOp::Eq => l == r,
-            CmpOp::NotEq => l != r,
-            CmpOp::Lt => l < r,
-            CmpOp::LtE => l <= r,
-            CmpOp::Gt => l > r,
-            CmpOp::GtE => l >= r,
-            _ => return Value::top(),
-        };
-        return Value::bool_val(result);
+    match op {
+        CmpOp::Lt => lhs.apply(rhs, Atom::lt),
+        CmpOp::LtE => lhs.apply(rhs, Atom::leq),
+        CmpOp::Gt => rhs.apply(lhs, Atom::lt),
+        CmpOp::GtE => rhs.apply(lhs, Atom::leq),
+        _ => Value::top(),
     }
-    Value::top()
 }
 
 fn is_truthy(val: &Value) -> Option<bool> {
@@ -675,7 +627,10 @@ fn parse_single_atom(s: &str) -> Option<Atom> {
         if parts.len() == 2 {
             let lo = parse_ext_int(parts[0].trim())?;
             let hi = parse_ext_int(parts[1].trim())?;
-            return Some(Atom::Int(IntLattice { lower: lo, upper: hi }));
+            return Some(Atom::Int(IntLattice {
+                lower: lo,
+                upper: hi,
+            }));
         }
         if parts.len() == 1 {
             let v = parse_ext_int(parts[0].trim())?;

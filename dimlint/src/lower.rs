@@ -1,8 +1,17 @@
 /// Lowering from Ruff's Python AST to our desugared IR.
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 
 use crate::ir::*;
+
+static WHILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_while_var() -> String {
+    let id = WHILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("_while_{id}")
+}
 
 pub fn lower_module(module: &ast::ModModule) -> Block {
     lower_stmts(&module.body)
@@ -59,9 +68,38 @@ fn lower_stmt(stmt: &ast::Stmt) -> Option<Spanned<Stmt>> {
             Some(spanned(Stmt::For { target, iter, body }, range))
         }
         ast::Stmt::While(s) => {
+            // Desugar `while cond: body` into:
+            //   for _while in range(1_000_000_000):
+            //       if not cond:
+            //           pass
+            //       else:
+            //           body
             let test = lower_expr(&s.test);
             let body = lower_stmts(&s.body);
-            Some(spanned(Stmt::While { test, body }, range))
+            let desugared_body = vec![spanned(
+                Stmt::If {
+                    test: Expr::UnaryOp {
+                        op: UnaryOp::Not,
+                        operand: Box::new(test),
+                    },
+                    body: vec![spanned(Stmt::Break, range)],
+                    orelse: body,
+                },
+                range,
+            )];
+            Some(spanned(
+                Stmt::For {
+                    target: LValue::Name(fresh_while_var()),
+                    iter: Expr::Call {
+                        func: Box::new(Expr::Name("range".to_string())),
+                        args: vec![CallArg::Positional(Expr::Literal(Literal::Int(
+                            1_000_000_000,
+                        )))],
+                    },
+                    body: desugared_body,
+                },
+                range,
+            ))
         }
         ast::Stmt::FunctionDef(s) => {
             let name = s.name.to_string();
@@ -87,10 +125,15 @@ fn lower_stmt(stmt: &ast::Stmt) -> Option<Spanned<Stmt>> {
             Some(spanned(Stmt::Assert { test, msg }, range))
         }
         ast::Stmt::Pass(_) => Some(spanned(Stmt::Pass, range)),
-        ast::Stmt::Global(_) | ast::Stmt::Nonlocal(_) => {
-            // These are scope annotations; we can skip them for now
-            // and handle scoping in the interpreter.
-            None
+        ast::Stmt::Break(_) => Some(spanned(Stmt::Break, range)),
+        ast::Stmt::Continue(_) => Some(spanned(Stmt::Continue, range)),
+        ast::Stmt::Global(s) => {
+            let names = s.names.iter().map(|n| n.to_string()).collect();
+            Some(spanned(Stmt::Global(names), range))
+        }
+        ast::Stmt::Nonlocal(s) => {
+            let names = s.names.iter().map(|n| n.to_string()).collect();
+            Some(spanned(Stmt::Nonlocal(names), range))
         }
         other => {
             eprintln!("warning: unsupported statement `{other:?}`, skipping");

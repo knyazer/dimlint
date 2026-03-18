@@ -213,6 +213,72 @@ impl FloatLattice {
         atoms
     }
 
+    pub fn py_floor_div(self, rhs: Self) -> Atom {
+        let div_results = self.py_div(rhs);
+        // Take the join of all float results after flooring
+        let mut lower = f64::INFINITY;
+        let mut upper = f64::NEG_INFINITY;
+        let mut is_nan = self.is_nan || rhs.is_nan;
+        for atom in &div_results {
+            if let Atom::Float(fl) = atom {
+                lower = lower.min(fl.lower.floor());
+                upper = upper.max(fl.upper.ceil().floor()); // ceil then floor to be safe on upper
+                is_nan = is_nan || fl.is_nan;
+            }
+        }
+        if lower > upper {
+            // no float results from div, just return top
+            return Atom::Float(FloatLattice::top());
+        }
+        Atom::Float(FloatLattice {
+            lower,
+            upper,
+            is_nan,
+        })
+    }
+
+    pub fn py_mod(self, rhs: Self) -> Atom {
+        // Conservative: if we know the divisor bounds, bound the result
+        if rhs.lower > 0.0 {
+            return Atom::Float(FloatLattice {
+                lower: 0.0,
+                upper: rhs.upper,
+                is_nan: self.is_nan || rhs.is_nan,
+            });
+        }
+        if rhs.upper < 0.0 {
+            return Atom::Float(FloatLattice {
+                lower: rhs.lower,
+                upper: 0.0,
+                is_nan: self.is_nan || rhs.is_nan,
+            });
+        }
+        Atom::Float(FloatLattice::top())
+    }
+
+    pub fn py_pow(self, rhs: Self) -> Vec<Atom> {
+        // give up for now
+        vec![Atom::Float(FloatLattice::top())]
+    }
+
+    pub fn py_lt(self, other: FloatLattice) -> Atom {
+        let definitely_true = self.upper < other.lower && !self.is_nan && !other.is_nan;
+        let definitely_false = self.lower >= other.upper || self.is_nan || other.is_nan;
+        Atom::Bool(BoolLattice {
+            is_true: definitely_true || (!definitely_false),
+            is_false: definitely_false || (!definitely_true),
+        })
+    }
+
+    pub fn py_leq(self, other: FloatLattice) -> Atom {
+        let definitely_true = self.upper <= other.lower && !self.is_nan && !other.is_nan;
+        let definitely_false = self.lower > other.upper || self.is_nan || other.is_nan;
+        Atom::Bool(BoolLattice {
+            is_true: definitely_true || (!definitely_false),
+            is_false: definitely_false || (!definitely_true),
+        })
+    }
+
     pub fn py_eq(self, other: FloatLattice) -> Atom {
         Atom::Bool(BoolLattice {
             is_false: true,

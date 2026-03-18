@@ -43,8 +43,9 @@ impl Atom {
         match (a, b) {
             (Atom::Int(a), Atom::Int(b)) => vec![a.py_add(b)],
             (Atom::Float(a), Atom::Float(b)) => vec![a.py_add(b)],
-            (a @ Atom::Int(_), b @ Atom::Float(_)) => Atom::add(Atom::into_float(a), b),
-            (a @ Atom::Float(_), b @ Atom::Int(_)) => Atom::add(a, Atom::into_float(b)),
+            (Atom::Int(_), Atom::Float(_)) | (Atom::Float(_), Atom::Int(_)) => {
+                Atom::add(a.into_float(), b.into_float())
+            }
             _ => vec![Atom::Exception],
         }
     }
@@ -55,31 +56,23 @@ impl Atom {
             (Atom::Bool(_), Atom::Exception) | (Atom::Exception, Atom::Bool(_)) => {
                 vec![Atom::Exception]
             }
-
-            // nones propagate in conditions
             (Atom::None(_), _) | (_, Atom::None(_)) => {
                 vec![Atom::None(NoneLattice { is_none: true })]
             }
-            (Atom::Bool(a), b) => Atom::and(Atom::Bool(a), Atom::into_bool(b)),
-            (a, Atom::Bool(b)) => Atom::and(Atom::into_bool(a), Atom::Bool(b)),
-            (a, b) => Atom::and(Atom::into_bool(a), Atom::into_bool(b)),
+            (a, b) => Atom::and(a.into_bool(), b.into_bool()),
         }
     }
 
-    pub fn or_op(a: Atom, b: Atom) -> Vec<Atom> {
+    pub fn or(a: Atom, b: Atom) -> Vec<Atom> {
         match (a, b) {
             (Atom::Bool(a), Atom::Bool(b)) => vec![a.logical_or(b)],
             (Atom::Bool(_), Atom::Exception) | (Atom::Exception, Atom::Bool(_)) => {
                 vec![Atom::Exception]
             }
-
-            // nones propagate in conditions
             (Atom::None(_), _) | (_, Atom::None(_)) => {
                 vec![Atom::None(NoneLattice { is_none: true })]
             }
-            (Atom::Bool(a), b) => Atom::or_op(Atom::Bool(a), Atom::into_bool(b)),
-            (a, Atom::Bool(b)) => Atom::or_op(Atom::into_bool(a), Atom::Bool(b)),
-            (a, b) => Atom::or_op(Atom::into_bool(a), Atom::into_bool(b)),
+            (a, b) => Atom::or(a.into_bool(), b.into_bool()),
         }
     }
 
@@ -87,8 +80,9 @@ impl Atom {
         match (a, b) {
             (Atom::Int(a), Atom::Int(b)) => vec![a.py_sub(b)],
             (Atom::Float(a), Atom::Float(b)) => vec![a.py_sub(b)],
-            (a @ Atom::Int(_), b @ Atom::Float(_)) => Atom::sub(Atom::into_float(a), b),
-            (a @ Atom::Float(_), b @ Atom::Int(_)) => Atom::sub(a, Atom::into_float(b)),
+            (Atom::Int(_), Atom::Float(_)) | (Atom::Float(_), Atom::Int(_)) => {
+                Atom::sub(a.into_float(), b.into_float())
+            }
             _ => vec![Atom::Exception],
         }
     }
@@ -97,8 +91,9 @@ impl Atom {
         match (a, b) {
             (Atom::Int(a), Atom::Int(b)) => vec![a.py_mul(b)],
             (Atom::Float(a), Atom::Float(b)) => vec![a.py_mul(b)],
-            (a @ Atom::Int(_), b @ Atom::Float(_)) => Atom::mul(Atom::into_float(a), b),
-            (a @ Atom::Float(_), b @ Atom::Int(_)) => Atom::mul(a, Atom::into_float(b)),
+            (Atom::Int(_), Atom::Float(_)) | (Atom::Float(_), Atom::Int(_)) => {
+                Atom::mul(a.into_float(), b.into_float())
+            }
             _ => vec![Atom::Exception],
         }
     }
@@ -107,39 +102,19 @@ impl Atom {
         match (a, b) {
             (Atom::Float(a), Atom::Float(b)) => a.py_div(b),
             (Atom::Int(a), Atom::Int(b)) => a.py_div(b),
-            (a @ Atom::Int(_), b @ Atom::Float(_)) => Atom::div(Atom::into_float(a), b),
-            (a @ Atom::Float(_), b @ Atom::Int(_)) => Atom::div(a, Atom::into_float(b)),
+            (Atom::Int(_), Atom::Float(_)) | (Atom::Float(_), Atom::Int(_)) => {
+                Atom::div(a.into_float(), b.into_float())
+            }
             _ => vec![Atom::Exception],
         }
     }
 
     pub fn floor_div(a: Atom, b: Atom) -> Vec<Atom> {
         match (a, b) {
-            (Atom::Int(a), Atom::Int(b)) => {
-                // Python's // on ints returns an int (floor division)
-                let results = a.py_div(b);
-                // Keep only int results from the division
-                results
-                    .into_iter()
-                    .filter(|a| matches!(a, Atom::Int(_) | Atom::Exception))
-                    .collect()
-            }
-            (a @ Atom::Int(_), b @ Atom::Float(_)) => Atom::floor_div(Atom::into_float(a), b),
-            (a @ Atom::Float(_), b @ Atom::Int(_)) => Atom::floor_div(a, Atom::into_float(b)),
-            (Atom::Float(a), Atom::Float(b)) => {
-                // float // float returns float (floor of the result)
-                let results = a.py_div(b);
-                results
-                    .into_iter()
-                    .map(|atom| match atom {
-                        Atom::Float(fl) => Atom::Float(FloatLattice {
-                            lower: fl.lower.floor(),
-                            upper: fl.upper.floor(),
-                            is_nan: fl.is_nan,
-                        }),
-                        other => other,
-                    })
-                    .collect()
+            (Atom::Int(a), Atom::Int(b)) => vec![a.py_floor_div(b)],
+            (Atom::Float(a), Atom::Float(b)) => vec![a.py_floor_div(b)],
+            (Atom::Int(_), Atom::Float(_)) | (Atom::Float(_), Atom::Int(_)) => {
+                Atom::floor_div(a.into_float(), b.into_float())
             }
             _ => vec![Atom::Exception],
         }
@@ -147,26 +122,10 @@ impl Atom {
 
     pub fn modulo(a: Atom, b: Atom) -> Vec<Atom> {
         match (a, b) {
-            (Atom::Int(a), Atom::Int(b)) => {
-                // For concrete values, compute directly
-                if let (ExtInt::Finite(av), ExtInt::Finite(bv)) = (a.lower, b.lower) {
-                    if a.lower == a.upper && b.lower == b.upper && bv != 0 {
-                        return vec![Atom::Int(IntLattice::exact(av.rem_euclid(bv)))];
-                    }
-                }
-                // Otherwise widen
-                if let ExtInt::Finite(bv) = b.upper {
-                    if b.lower == b.upper && bv > 0 {
-                        return vec![Atom::Int(IntLattice {
-                            lower: ExtInt::Finite(0),
-                            upper: ExtInt::Finite(bv - 1),
-                        })];
-                    }
-                }
-                vec![Atom::Int(IntLattice {
-                    lower: ExtInt::NegInf,
-                    upper: ExtInt::PosInf,
-                })]
+            (Atom::Int(a), Atom::Int(b)) => vec![a.py_mod(b)],
+            (Atom::Float(a), Atom::Float(b)) => vec![a.py_mod(b)],
+            (Atom::Int(_), Atom::Float(_)) | (Atom::Float(_), Atom::Int(_)) => {
+                Atom::modulo(a.into_float(), b.into_float())
             }
             _ => vec![Atom::Exception],
         }
@@ -174,26 +133,47 @@ impl Atom {
 
     pub fn pow(a: Atom, b: Atom) -> Vec<Atom> {
         match (a, b) {
-            (Atom::Int(a), Atom::Int(b)) => {
-                if let (ExtInt::Finite(av), ExtInt::Finite(bv)) = (a.lower, b.lower) {
-                    if a.lower == a.upper && b.lower == b.upper && bv >= 0 && bv < 64 {
-                        if let Some(result) = av.checked_pow(bv as u32) {
-                            return vec![Atom::Int(IntLattice::exact(result))];
-                        }
-                    }
-                }
-                vec![Atom::Int(IntLattice {
-                    lower: ExtInt::NegInf,
-                    upper: ExtInt::PosInf,
-                })]
+            (Atom::Int(a), Atom::Int(b)) => a.py_pow(b),
+            (Atom::Float(a), Atom::Float(b)) => a.py_pow(b),
+            (Atom::Int(_), Atom::Float(_)) | (Atom::Float(_), Atom::Int(_)) => {
+                Atom::pow(a.into_float(), b.into_float())
             }
             _ => vec![Atom::Exception],
         }
     }
 
-    pub fn into_float(a: Atom) -> Atom {
-        match a {
-            Atom::Float(_) => a,
+    pub fn lt(a: Atom, b: Atom) -> Vec<Atom> {
+        match (a, b) {
+            (Atom::Int(a), Atom::Int(b)) => vec![a.py_lt(b)],
+            (Atom::Float(a), Atom::Float(b)) => vec![a.py_lt(b)],
+            (Atom::Int(_), Atom::Float(_)) | (Atom::Float(_), Atom::Int(_)) => {
+                Atom::lt(a.into_float(), b.into_float())
+            }
+            _ => vec![Atom::Exception],
+        }
+    }
+
+    pub fn leq(a: Atom, b: Atom) -> Vec<Atom> {
+        match (a, b) {
+            (Atom::Int(a), Atom::Int(b)) => {
+                // a <= b ≡ a < b + 1 for integers
+                let b_plus_1 = IntLattice {
+                    lower: b.lower + ExtInt::Finite(1),
+                    upper: b.upper + ExtInt::Finite(1),
+                };
+                vec![a.py_lt(b_plus_1)]
+            }
+            (Atom::Float(a), Atom::Float(b)) => vec![a.py_leq(b)],
+            (Atom::Int(_), Atom::Float(_)) | (Atom::Float(_), Atom::Int(_)) => {
+                Atom::leq(a.into_float(), b.into_float())
+            }
+            _ => vec![Atom::Exception],
+        }
+    }
+
+    pub fn into_float(self) -> Atom {
+        match self {
+            Atom::Float(_) => self,
             Atom::Int(v) => Atom::Float(FloatLattice {
                 lower: v.lower.into_float(),
                 upper: v.upper.into_float(),
@@ -203,9 +183,9 @@ impl Atom {
         }
     }
 
-    pub fn into_bool(a: Atom) -> Atom {
-        match a {
-            Atom::Bool(_) => a,
+    pub fn into_bool(self) -> Atom {
+        match self {
+            Atom::Bool(_) => self,
             Atom::Float(v) => v.py_eq(FloatLattice {
                 lower: 0.0,
                 upper: 0.0,

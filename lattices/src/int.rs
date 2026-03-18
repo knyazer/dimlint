@@ -31,6 +31,31 @@ impl ExtInt {
         }
     }
 
+    pub fn floor_div(self, other: ExtInt) -> Option<ExtInt> {
+        match (self, other) {
+            (ExtInt::Finite(a), ExtInt::Finite(b)) if b != 0 => {
+                let d = a / b;
+                let r = a % b;
+                Some(ExtInt::Finite(if r != 0 && ((r ^ b) < 0) {
+                    d - 1
+                } else {
+                    d
+                }))
+            }
+            (ExtInt::Finite(a), ExtInt::PosInf) => {
+                Some(ExtInt::Finite(if a >= 0 { 0 } else { -1 }))
+            }
+            (ExtInt::Finite(a), ExtInt::NegInf) => {
+                Some(ExtInt::Finite(if a <= 0 { 0 } else { -1 }))
+            }
+            (ExtInt::PosInf, ExtInt::Finite(b)) if b > 0 => Some(ExtInt::PosInf),
+            (ExtInt::PosInf, ExtInt::Finite(b)) if b < 0 => Some(ExtInt::NegInf),
+            (ExtInt::NegInf, ExtInt::Finite(b)) if b > 0 => Some(ExtInt::NegInf),
+            (ExtInt::NegInf, ExtInt::Finite(b)) if b < 0 => Some(ExtInt::PosInf),
+            _ => None,
+        }
+    }
+
     pub fn div_float(self, other: ExtInt) -> Option<f64> {
         match (self, other) {
             (_, ExtInt::Finite(0)) => None,
@@ -139,6 +164,18 @@ impl IntLattice {
             is_false: true,
         })
     }
+
+    pub fn py_lt(self, other: IntLattice) -> Atom {
+        // definitely true if self.upper < other.lower
+        // definitely false if self.lower >= other.upper
+        let definitely_true = self.upper < other.lower;
+        let definitely_false = self.lower >= other.upper;
+        Atom::Bool(BoolLattice {
+            is_true: definitely_true || (!definitely_false),
+            is_false: definitely_false || (!definitely_true),
+        })
+    }
+
 }
 
 impl Lattice for IntLattice {
@@ -268,6 +305,48 @@ impl IntLattice {
         })
     }
 
+    pub fn py_floor_div(self, rhs: Self) -> Atom {
+        // Python's // on ints: floor(a / b), result is always int
+        // Same zero-handling as py_div but simpler output
+        if rhs.lower <= ExtInt::Finite(-1) && rhs.upper >= ExtInt::Finite(1) {
+            // zero is inside — give up, return top
+            return Atom::Int(IntLattice::top());
+        }
+
+        let good_divisor = if rhs.lower == ExtInt::Finite(0) {
+            IntLattice {
+                lower: ExtInt::Finite(1),
+                upper: rhs.upper,
+            }
+        } else if rhs.upper == ExtInt::Finite(0) {
+            IntLattice {
+                lower: rhs.lower,
+                upper: ExtInt::Finite(-1),
+            }
+        } else {
+            rhs
+        };
+
+        if good_divisor.is_bot() {
+            return Atom::Exception;
+        }
+
+        let results = [
+            self.lower.floor_div(good_divisor.lower),
+            self.lower.floor_div(good_divisor.upper),
+            self.upper.floor_div(good_divisor.lower),
+            self.upper.floor_div(good_divisor.upper),
+        ];
+
+        if results.iter().all(Option::is_none) {
+            Atom::Int(IntLattice::top())
+        } else {
+            let lower = *results.iter().flatten().min().unwrap();
+            let upper = *results.iter().flatten().max().unwrap();
+            Atom::Int(IntLattice { lower, upper })
+        }
+    }
+
     pub fn py_div(self, rhs: Self) -> Vec<Atom> {
         // it is important to remember here that the other interval is _also_ an integer,
 
@@ -382,5 +461,49 @@ impl IntLattice {
         atoms.push(atom_float);
 
         atoms
+    }
+
+    pub fn py_mod(self, rhs: IntLattice) -> Atom {
+        // For concrete values, compute directly
+        if let (ExtInt::Finite(av), ExtInt::Finite(bv)) = (self.lower, rhs.lower) {
+            if self.lower == self.upper && rhs.lower == rhs.upper && bv != 0 {
+                return Atom::Int(IntLattice::exact(av.rem_euclid(bv)));
+            }
+        }
+        // If divisor is a known positive constant, result is in [0, bv-1]
+        if let ExtInt::Finite(bv) = rhs.upper {
+            if rhs.lower == rhs.upper && bv > 0 {
+                return Atom::Int(IntLattice {
+                    lower: ExtInt::Finite(0),
+                    upper: ExtInt::Finite(bv - 1),
+                });
+            }
+        }
+        Atom::Int(IntLattice {
+            lower: ExtInt::NegInf,
+            upper: ExtInt::PosInf,
+        })
+    }
+
+    pub fn py_pow(self, rhs: IntLattice) -> Vec<Atom> {
+        if let (ExtInt::Finite(av), ExtInt::Finite(bv)) = (self.lower, rhs.lower) {
+            if self.lower == self.upper && rhs.lower == rhs.upper && bv >= 0 {
+                if let Some(result) = av.checked_pow(bv as u32) {
+                    return vec![Atom::Int(IntLattice::exact(result))];
+                }
+            }
+        }
+
+        vec![
+            Atom::Int(IntLattice {
+                lower: ExtInt::NegInf,
+                upper: ExtInt::PosInf,
+            }),
+            Atom::Float(FloatLattice {
+                lower: 0.0,
+                upper: self.upper.max(rhs.upper).into_float(),
+                is_nan: false,
+            }),
+        ]
     }
 }

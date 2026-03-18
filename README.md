@@ -5,10 +5,10 @@
 
 ## Jaxpr compiler in rust?
 
-Jaxprs - intermediate representations of jax - are something that any jax program compiles to.
+Jaxprs - intermediate representations of jax - are something that any jax program goes through at some point of its life.
 However, one would have to deal with quite a bit of syntax-wrestling to construct a compiler from python into jaxprs statically,
-since jaxpr were explicitly made for a different reason. Besides, some of the checks couldn't be done on jaxpr level, we will
-have to deal with the heavy meta-programming machinery of python, and I don't want to do this overall.
+since jaxpr were explicitly made to be built from interpreting python code. Besides, some of the checks couldn't be done on jaxpr level, we will
+have to deal with the heavy meta-programming machinery of python, and I don't want to do this.
 
 ## Symbolic interpreter
 
@@ -20,7 +20,7 @@ def fn(x: Float[Array, "size1"], y: Float[Array, "size2"]):
 can be trivially done symbolically, meaning we have 'size1' and 'size2' as "symbols" - variables.
 And, we feel like this is the way to catch most of the jax issues.
 One could even see that you can catch _all_ of the runtime errors - since one is forced to have constant shapes,
-shapes of the intermediate arrays/output arrays are *guaranteed* to be trivial functions of the input shapes and constants.
+shapes of the intermediate arrays/output arrays are *guaranteed* to be the results of pure functions of the input shapes and constants.
 
 The most complex case one would have to handle is something like
 ```py
