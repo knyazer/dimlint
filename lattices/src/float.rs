@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::hash::Hash;
 
-use crate::{Atom, BoolLattice, Lattice};
+use crate::{Atom, BoolLattice, Constraint, Lattice};
 
 #[derive(Clone, Debug, PartialEq, Copy)]
 pub struct FloatLattice {
@@ -277,6 +277,33 @@ impl FloatLattice {
             is_true: definitely_true || (!definitely_false),
             is_false: definitely_false || (!definitely_true),
         })
+    }
+
+    pub fn restrict(self, constraint: Constraint) -> Vec<Atom> {
+        let result: Vec<FloatLattice> = match constraint {
+            Constraint::Truthy => vec![self],
+            Constraint::Falsy => {
+                if self.lower <= 0.0 && self.upper >= 0.0 {
+                    vec![FloatLattice { lower: 0.0, upper: 0.0, is_nan: false }]
+                } else {
+                    vec![]
+                }
+            }
+            Constraint::Lt(Atom::Float(rhs)) => {
+                vec![FloatLattice { lower: self.lower, upper: self.upper.min(rhs.upper), is_nan: false }]
+            }
+            Constraint::LtE(Atom::Float(rhs)) => {
+                vec![FloatLattice { lower: self.lower, upper: self.upper.min(rhs.upper), is_nan: false }]
+            }
+            Constraint::Gt(Atom::Float(rhs)) => {
+                vec![FloatLattice { lower: self.lower.max(rhs.lower), upper: self.upper, is_nan: false }]
+            }
+            Constraint::GtE(Atom::Float(rhs)) => {
+                vec![FloatLattice { lower: self.lower.max(rhs.lower), upper: self.upper, is_nan: false }]
+            }
+            _ => vec![self],
+        };
+        result.into_iter().filter(|fl| !fl.is_bot()).map(Atom::Float).collect()
     }
 
     pub fn py_eq(self, other: FloatLattice) -> Atom {

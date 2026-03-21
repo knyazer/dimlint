@@ -1,7 +1,7 @@
 use std::cmp::{self, Ordering};
 use std::ops::{Add, Mul, Sub};
 
-use crate::{Atom, BoolLattice, FloatLattice, Lattice};
+use crate::{Atom, BoolLattice, Constraint, FloatLattice, Lattice};
 
 #[derive(Clone, PartialEq, Eq, Debug, Copy, Hash)]
 pub enum ExtInt {
@@ -159,9 +159,13 @@ impl IntLattice {
 
 impl IntLattice {
     pub fn py_eq(self, other: IntLattice) -> Atom {
+        let def_true =
+            other.lower == other.upper && self.lower == self.upper && self.lower == other.lower;
+        let def_false = (other.lower > self.upper) || (self.lower > other.upper);
+
         Atom::Bool(BoolLattice {
-            is_true: true,
-            is_false: true,
+            is_true: def_true || (!def_false),
+            is_false: def_false || (!def_true),
         })
     }
 
@@ -175,7 +179,6 @@ impl IntLattice {
             is_false: definitely_false || (!definitely_true),
         })
     }
-
 }
 
 impl Lattice for IntLattice {
@@ -483,6 +486,73 @@ impl IntLattice {
             lower: ExtInt::NegInf,
             upper: ExtInt::PosInf,
         })
+    }
+
+    pub fn restrict(self, constraint: Constraint) -> Vec<Atom> {
+        let result: Vec<IntLattice> = match constraint {
+            Constraint::Truthy => {
+                let mut parts = Vec::new();
+                if self.lower < ExtInt::Finite(0) {
+                    parts.push(IntLattice {
+                        lower: self.lower,
+                        upper: cmp::min(self.upper, ExtInt::Finite(-1)),
+                    });
+                }
+                if self.upper > ExtInt::Finite(0) {
+                    parts.push(IntLattice {
+                        lower: cmp::max(self.lower, ExtInt::Finite(1)),
+                        upper: self.upper,
+                    });
+                }
+                parts
+            }
+            Constraint::Falsy => {
+                if self.lower <= ExtInt::Finite(0) && self.upper >= ExtInt::Finite(0) {
+                    vec![IntLattice::exact(0)]
+                } else {
+                    vec![]
+                }
+            }
+            Constraint::Lt(Atom::Int(rhs)) => {
+                let upper = cmp::min(self.upper, rhs.upper - ExtInt::Finite(1));
+                vec![IntLattice { lower: self.lower, upper }]
+            }
+            Constraint::LtE(Atom::Int(rhs)) => {
+                let upper = cmp::min(self.upper, rhs.upper);
+                vec![IntLattice { lower: self.lower, upper }]
+            }
+            Constraint::Gt(Atom::Int(rhs)) => {
+                let lower = cmp::max(self.lower, rhs.lower + ExtInt::Finite(1));
+                vec![IntLattice { lower, upper: self.upper }]
+            }
+            Constraint::GtE(Atom::Int(rhs)) => {
+                let lower = cmp::max(self.lower, rhs.lower);
+                vec![IntLattice { lower, upper: self.upper }]
+            }
+            Constraint::Eq(Atom::Int(rhs)) => {
+                let lower = cmp::max(self.lower, rhs.lower);
+                let upper = cmp::min(self.upper, rhs.upper);
+                vec![IntLattice { lower, upper }]
+            }
+            Constraint::NotEq(Atom::Int(rhs)) => {
+                if rhs.lower == rhs.upper {
+                    let v = rhs.lower;
+                    if self.lower == v && self.upper == v {
+                        vec![]
+                    } else if self.lower == v {
+                        vec![IntLattice { lower: v + ExtInt::Finite(1), upper: self.upper }]
+                    } else if self.upper == v {
+                        vec![IntLattice { lower: self.lower, upper: v - ExtInt::Finite(1) }]
+                    } else {
+                        vec![self]
+                    }
+                } else {
+                    vec![self]
+                }
+            }
+            _ => vec![self],
+        };
+        result.into_iter().filter(|il| !il.is_bot()).map(Atom::Int).collect()
     }
 
     pub fn py_pow(self, rhs: IntLattice) -> Vec<Atom> {

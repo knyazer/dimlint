@@ -9,8 +9,10 @@ def outer(a):
     return inner
 
 f = outer(2)
-n1 = f(3, d=4)              #! n1 == int[12]
-n2 = f(1)                    #! n2 == int[6]
+n1 = f(3, d=4)
+#! n1 == int[12]
+n2 = f(1)
+#! n2 == int[6]
 
 # shadowing between levels
 
@@ -21,7 +23,8 @@ def outer_shadow(x):
     return inner
 
 f2 = outer_shadow(10)
-s1 = f2(7)                   #! s1 == int[17]
+s1 = f2(7)
+#! s1 == int[17]
 
 # nonlocal mutation
 
@@ -34,8 +37,10 @@ def counter(start):
     return inc
 
 c = counter(5)
-a = c()                      #! a == int[6]
-b = c()                      #! b == int[7]
+a = c()
+#! a == int[6]
+b = c()
+#! b == int[7]
 
 # deeper nesting with captures
 
@@ -50,4 +55,5 @@ def level1(p):
 
 f3 = level1(2)
 f4 = f3(3)
-res = f4(4)                  #! res == int[16]
+res = f4(4)
+#! res == int[16]

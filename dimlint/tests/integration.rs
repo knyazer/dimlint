@@ -74,6 +74,11 @@ fn test_containers() {
     test_file("containers.py");
 }
 
+#[test]
+fn test_functions_higher_order() {
+    test_file("functions_higher_order.py");
+}
+
 /// Run all test files and report which ones pass/fail.
 #[test]
 fn summary() {
@@ -86,6 +91,7 @@ fn summary() {
         "functions_nested.py",
         "conditionals.py",
         "containers.py",
+        "functions_higher_order.py",
     ];
 
     let mut passed = 0;

@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::{Atom, Lattice};
+use crate::{Atom, Constraint, Lattice};
 
 #[derive(Clone, Debug, PartialEq, Eq, Copy, Hash)]
 pub struct BoolLattice {
@@ -113,19 +113,15 @@ impl BoolLattice {
         })
     }
 
-    pub fn logical_not(self) -> Atom {
-        Atom::Bool(BoolLattice {
-            is_true: self.is_false,
-            is_false: self.is_true,
-        })
+    pub fn restrict(self, constraint: Constraint) -> Vec<Atom> {
+        let result = match constraint {
+            Constraint::Truthy => BoolLattice { is_true: self.is_true, is_false: false },
+            Constraint::Falsy => BoolLattice { is_true: false, is_false: self.is_false },
+            _ => unreachable!("comparison constraints should be normalized away from Bool"),
+        };
+        if result.is_bot() { vec![] } else { vec![Atom::Bool(result)] }
     }
 
-    pub fn py_eq(self) -> Atom {
-        Atom::Bool(BoolLattice {
-            is_true: true,
-            is_false: true,
-        })
-    }
 }
 
 impl PartialOrd for BoolLattice {

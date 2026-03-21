@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::Lattice;
+use crate::{Atom, Constraint, Lattice};
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy, Hash)]
 pub struct NoneLattice {
@@ -48,6 +48,17 @@ impl Lattice for NoneLattice {
 
     fn top() -> Self {
         NoneLattice { is_none: true }
+    }
+}
+
+impl NoneLattice {
+    /// Only called for Truthy/Falsy. Comparison constraints don't narrow None.
+    pub fn restrict(self, constraint: Constraint) -> Vec<Atom> {
+        match constraint {
+            Constraint::Truthy => vec![], // None is never truthy
+            Constraint::Falsy => vec![Atom::None(self)], // None is always falsy
+            _ => vec![Atom::None(self)],
+        }
     }
 }
 

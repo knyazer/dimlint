@@ -67,16 +67,14 @@ pub enum Stmt {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
-    /// Unknown / unsupported — the interpreter should map this to `Value::top()`.
-    Top,
-
     /// Integer, float, string, bool, or None literal.
     Literal(Literal),
 
     /// Variable reference.
     Name(String),
 
-    /// `lhs op rhs` — arithmetic.
+    /// `lhs op rhs` — arithmetic, logical, and comparison.
+    /// Chains like `a < b < c` are desugared to `BinOp(And, ...)`.
     BinOp {
         lhs: Box<Expr>,
         op: BinOp,
@@ -85,14 +83,6 @@ pub enum Expr {
 
     /// `-x`, `not x`
     UnaryOp { op: UnaryOp, operand: Box<Expr> },
-
-    /// `lhs cmp rhs` — always a single comparison.
-    /// Chains like `a < b < c` are desugared to `BinOp(And, ...)`.
-    Compare {
-        lhs: Box<Expr>,
-        op: CmpOp,
-        rhs: Box<Expr>,
-    },
 
     /// `func(args...)`
     Call { func: Box<Expr>, args: Vec<CallArg> },
@@ -116,13 +106,6 @@ pub enum Expr {
         orelse: Box<Expr>,
     },
 
-    /// `[elt for target in iter]` — single-clause only.
-    /// Multi-clause comprehensions are nested during lowering.
-    ListComp {
-        elt: Box<Expr>,
-        target: LValue,
-        iter: Box<Expr>,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +146,7 @@ pub enum ParamKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
+    // Arithmetic
     Add,
     Sub,
     Mul,
@@ -170,18 +154,10 @@ pub enum BinOp {
     FloorDiv,
     Mod,
     Pow,
+    // Logical
     And,
     Or,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnaryOp {
-    Neg,
-    Not,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CmpOp {
+    // Comparison
     Eq,
     NotEq,
     Lt,
@@ -192,6 +168,12 @@ pub enum CmpOp {
     IsNot,
     In,
     NotIn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
 }
 
 #[derive(Debug, Clone)]

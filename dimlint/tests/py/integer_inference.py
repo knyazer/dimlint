@@ -1,20 +1,29 @@
 # fmt: off
 
 ### basic ops
-x = 5          #! x == int[5]
-y = x + 2      #! y == int[7]; x == int[5]
-z = y * x + 5  #! z == int[40]
+x = 5
+#! x == int[5]
+y = x + 2
+#! y == int[7]; x == int[5]
+z = y * x + 5
+#! z == int[40]
 
-x = 11         #! x == int[11]; y == int[7]; z == int[40]
-y = x + 2 - 3  #! y == int[10]; x == int[11]; z == int[40]
+x = 11
+#! x == int[11]; y == int[7]; z == int[40]
+y = x + 2 - 3
+#! y == int[10]; x == int[11]; z == int[40]
 
-y //= 2        #! y == int[5]
-z //= 2        #! z == int[20]
+y //= 2
+#! y == int[5]
+z //= 2
+#! z == int[20]
 
-n = ((5 + 3) // 3 + 7 - 2) * 7 #! n == int[49]
+n = ((5 + 3) // 3 + 7 - 2) * 7
+#! n == int[49]
 
 ### some (basic) list stuff to allow for loops
-i = range(5)   #! i == top
+i = range(5)
+#! i == top
 
 ### loops
 

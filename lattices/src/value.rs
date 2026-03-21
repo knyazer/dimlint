@@ -1,7 +1,6 @@
-use core::f64;
 use std::collections::HashSet;
 
-use crate::{Atom, BoolLattice, ExtInt, FloatLattice, IntLattice, Lattice, NoneLattice};
+use crate::{Atom, BoolLattice, Constraint, ExtInt, FloatLattice, FuncLattice, IntLattice, Lattice, NoneLattice};
 
 #[derive(Debug, Clone, Eq)]
 pub struct Value {
@@ -25,7 +24,9 @@ impl Value {
         let mut ints: Vec<IntLattice> = Vec::new();
         let mut bools: Vec<BoolLattice> = Vec::new();
         let mut nones: Vec<NoneLattice> = Vec::new();
+        let mut funcs: Vec<FuncLattice> = Vec::new();
         let mut has_exception = false;
+        let mut has_unbound = false;
 
         for atom in self.atoms {
             match atom {
@@ -33,7 +34,9 @@ impl Value {
                 Atom::Int(f) => ints.push(f),
                 Atom::Bool(f) => bools.push(f),
                 Atom::None(f) => nones.push(f),
+                Atom::Func(f) => funcs.push(f),
                 Atom::Exception => has_exception = true,
+                Atom::Unbound => has_unbound = true,
             }
         }
 
@@ -41,24 +44,29 @@ impl Value {
         let new_ints = IntLattice::partial_join(ints);
         let new_bools = BoolLattice::partial_join(bools);
         let new_nones = NoneLattice::partial_join(nones);
+        let new_funcs = FuncLattice::partial_join(funcs);
 
         let mut atoms = Vec::new();
         atoms.extend(new_ints.into_iter().map(Atom::Int));
         atoms.extend(new_floats.into_iter().map(Atom::Float));
         atoms.extend(new_bools.into_iter().map(Atom::Bool));
         atoms.extend(new_nones.into_iter().map(Atom::None));
+        atoms.extend(new_funcs.into_iter().map(Atom::Func));
         if has_exception {
             atoms.push(Atom::Exception);
+        }
+        if has_unbound {
+            atoms.push(Atom::Unbound);
         }
         Value { atoms }
     }
 
-    pub fn is_upper(&self) -> bool {
+    pub fn is_top(&self) -> bool {
         *self == Value::top()
     }
 
     pub fn apply(&self, other: &Value, op: fn(Atom, Atom) -> Vec<Atom>) -> Value {
-        if self.is_upper() || other.is_upper() {
+        if self.is_top() || other.is_top() {
             return Value::top();
         }
 
@@ -102,6 +110,18 @@ impl Value {
         }
     }
 
+    pub fn func(id: u64) -> Value {
+        Value {
+            atoms: vec![Atom::Func(FuncLattice { id })],
+        }
+    }
+
+    pub fn unbound() -> Value {
+        Value {
+            atoms: vec![Atom::Unbound],
+        }
+    }
+
     pub fn none() -> Value {
         Value {
             atoms: vec![Atom::None(NoneLattice { is_none: true })],
@@ -109,7 +129,12 @@ impl Value {
     }
 
     pub fn bool_val(b: bool) -> Value {
-        Value::int(if b { 1 } else { 0 })
+        Value {
+            atoms: vec![Atom::Bool(BoolLattice {
+                is_true: b,
+                is_false: !b,
+            })],
+        }
     }
 
     pub fn top() -> Value {
@@ -149,6 +174,113 @@ impl Value {
         None
     }
 
+    fn assert_not_pure_error(&self) {
+        let all_error = self.atoms.iter().all(|a| matches!(a, Atom::Exception | Atom::Unbound));
+        if all_error && !self.atoms.is_empty() {
+            panic!("is_truthy/is_falsy called on pure error value: {self}");
+        }
+    }
+
+    /// Can this value be truthy?
+    pub fn is_truthy(&self) -> bool {
+        self.assert_not_pure_error();
+        if self.is_top() {
+            return true;
+        }
+        for atom in &self.atoms {
+            match atom {
+                Atom::Int(il) => {
+                    if il.lower != il.upper || il.lower != ExtInt::Finite(0) {
+                        return true;
+                    }
+                }
+                Atom::Float(fl) => {
+                    if fl.lower != fl.upper || fl.lower != 0.0 || fl.is_nan {
+                        return true;
+                    }
+                }
+                Atom::Bool(b) => {
+                    if b.is_true {
+                        return true;
+                    }
+                }
+                Atom::Func(_) => return true, // functions are always truthy
+                Atom::None(_) | Atom::Exception | Atom::Unbound => {}
+            }
+        }
+        false
+    }
+
+    /// Can this value be falsy?
+    pub fn is_falsy(&self) -> bool {
+        self.assert_not_pure_error();
+        if self.is_top() {
+            return true;
+        }
+        if self.atoms.is_empty() {
+            return true;
+        }
+        for atom in &self.atoms {
+            match atom {
+                Atom::Int(il) => {
+                    if il.lower <= ExtInt::Finite(0) && il.upper >= ExtInt::Finite(0) {
+                        return true;
+                    }
+                }
+                Atom::Float(fl) => {
+                    if fl.lower <= 0.0 && fl.upper >= 0.0 {
+                        return true;
+                    }
+                }
+                Atom::Bool(b) => {
+                    if b.is_false {
+                        return true;
+                    }
+                }
+                Atom::None(_) => return true,
+                Atom::Func(_) => {} // functions are never falsy
+                Atom::Exception | Atom::Unbound => {}
+            }
+        }
+        false
+    }
+
+    /// Narrow this value to only the subset satisfying `constraint`.
+    pub fn restrict(self, constraint: Constraint) -> Value {
+        let atoms: Vec<Atom> = self
+            .atoms
+            .into_iter()
+            .flat_map(|a| a.restrict(constraint))
+            .collect();
+        Value { atoms }.normalize()
+    }
+
+    /// Extract function IDs from this value. Returns None if this value
+    /// contains a top-func (could be any function).
+    pub fn func_ids(&self) -> Option<Vec<u64>> {
+        let mut ids = Vec::new();
+        for atom in &self.atoms {
+            if let Atom::Func(fl) = atom {
+                if fl.is_top() {
+                    return None; // could be any function
+                }
+                ids.push(fl.id);
+            }
+        }
+        Some(ids)
+    }
+
+    /// Remove Unbound atoms from this value.
+    /// Use after a point where we know the name resolved (no NameError).
+    pub fn strip_unbound(self) -> Value {
+        let atoms = self
+            .atoms
+            .into_iter()
+            .filter(|a| !matches!(a, Atom::Unbound))
+            .collect();
+        Value { atoms }.normalize()
+    }
+
     pub fn negate(self) -> Value {
         let atoms = self
             .atoms
@@ -185,7 +317,7 @@ impl Value {
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.atoms.is_empty() {
-            return write!(f, "lowertom");
+            return write!(f, "bot");
         }
         for (i, atom) in self.atoms.iter().enumerate() {
             if i > 0 {
@@ -236,7 +368,15 @@ impl std::fmt::Display for Value {
                     }
                 )?,
                 Atom::None(_) => write!(f, "None")?,
+                Atom::Func(fl) => {
+                    if fl.is_top() {
+                        write!(f, "func[any]")?;
+                    } else {
+                        write!(f, "func[{}]", fl.id)?;
+                    }
+                }
                 Atom::Exception => write!(f, "Exception")?,
+                Atom::Unbound => write!(f, "Unbound")?,
             }
         }
         Ok(())

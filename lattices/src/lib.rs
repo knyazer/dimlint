@@ -1,14 +1,37 @@
 mod r#bool;
 mod float;
+mod func;
 mod int;
 mod other;
 mod value;
 
 pub use r#bool::BoolLattice;
 pub use float::FloatLattice;
+pub use func::FuncLattice;
 pub use int::{ExtInt, IntLattice};
 pub use other::NoneLattice;
 pub use value::Value;
+
+/// A constraint used to narrow values in conditional branches.
+#[derive(Debug, Clone, Copy)]
+pub enum Constraint {
+    /// Value is used in a truthy context (e.g. `if x:`, true branch)
+    Truthy,
+    /// Value is used in a falsy context (e.g. `if x:`, false branch)
+    Falsy,
+    /// Value < rhs
+    Lt(Atom),
+    /// Value <= rhs
+    LtE(Atom),
+    /// Value > rhs
+    Gt(Atom),
+    /// Value >= rhs
+    GtE(Atom),
+    /// Value == rhs
+    Eq(Atom),
+    /// Value != rhs
+    NotEq(Atom),
+}
 
 pub trait Lattice: PartialOrd + PartialEq + Eq + Sized + std::fmt::Debug {
     fn join(self, other: Self) -> Self;
@@ -30,12 +53,13 @@ pub trait Lattice: PartialOrd + PartialEq + Eq + Sized + std::fmt::Debug {
 
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 pub enum Atom {
-    // Wrapper around all the lattices available
     Float(FloatLattice),
     Int(IntLattice),
     Bool(BoolLattice),
     None(NoneLattice),
+    Func(FuncLattice),
     Exception,
+    Unbound,
 }
 
 impl Atom {
@@ -142,6 +166,17 @@ impl Atom {
         }
     }
 
+    pub fn eq_cmp(a: Atom, b: Atom) -> Vec<Atom> {
+        match (a, b) {
+            (Atom::Int(a), Atom::Int(b)) => vec![a.py_eq(b)],
+            (Atom::Float(a), Atom::Float(b)) => vec![a.py_eq(b)],
+            (Atom::Int(_), Atom::Float(_)) | (Atom::Float(_), Atom::Int(_)) => {
+                Atom::eq_cmp(a.into_float(), b.into_float())
+            }
+            _ => vec![Atom::Exception],
+        }
+    }
+
     pub fn lt(a: Atom, b: Atom) -> Vec<Atom> {
         match (a, b) {
             (Atom::Int(a), Atom::Int(b)) => vec![a.py_lt(b)],
@@ -197,6 +232,77 @@ impl Atom {
             }),
             _ => Atom::Exception,
         }
+    }
+
+    /// Restrict this atom to only the values satisfying `constraint`.
+    /// Returns empty vec if no values survive.
+    pub fn restrict(self, constraint: Constraint) -> Vec<Atom> {
+        // Truthy/Falsy are type-independent — dispatch directly
+        if matches!(constraint, Constraint::Truthy | Constraint::Falsy) {
+            return match self {
+                Atom::Int(il) => il.restrict(constraint),
+                Atom::Float(fl) => fl.restrict(constraint),
+                Atom::Bool(bl) => bl.restrict(constraint),
+                Atom::None(nl) => nl.restrict(constraint),
+                Atom::Func(fl) => fl.restrict(constraint),
+                Atom::Exception | Atom::Unbound => vec![self],
+            };
+        }
+
+        // For comparison constraints, normalize types first:
+        // Bool → Int, then Int+Float → Float
+        let (norm_self, norm_constraint) = Self::normalize_for_constraint(self, constraint);
+        match norm_self {
+            Atom::Int(il) => il.restrict(norm_constraint),
+            Atom::Float(fl) => fl.restrict(norm_constraint),
+            Atom::Bool(_) => unreachable!("Bool should have been normalized to Int"),
+            other => vec![other],
+        }
+    }
+
+    /// Normalize self and the constraint's rhs atom to a common numeric type.
+    /// Bool → Int. If one side is Float and the other Int, promote to Float.
+    fn normalize_for_constraint(self_atom: Atom, constraint: Constraint) -> (Atom, Constraint) {
+        let rhs = match constraint {
+            Constraint::Lt(a) | Constraint::LtE(a) | Constraint::Gt(a) |
+            Constraint::GtE(a) | Constraint::Eq(a) | Constraint::NotEq(a) => a,
+            Constraint::Truthy | Constraint::Falsy => unreachable!(),
+        };
+
+        // Bool → Int
+        let lhs = match self_atom {
+            Atom::Bool(b) => Atom::Int(IntLattice {
+                lower: ExtInt::Finite(if b.is_false { 0 } else { 1 }),
+                upper: ExtInt::Finite(if b.is_true { 1 } else { 0 }),
+            }),
+            other => other,
+        };
+        let rhs = match rhs {
+            Atom::Bool(b) => Atom::Int(IntLattice {
+                lower: ExtInt::Finite(if b.is_false { 0 } else { 1 }),
+                upper: ExtInt::Finite(if b.is_true { 1 } else { 0 }),
+            }),
+            other => other,
+        };
+
+        // Int + Float → both Float
+        let (lhs, rhs) = match (&lhs, &rhs) {
+            (Atom::Int(_), Atom::Float(_)) => (lhs.into_float(), rhs),
+            (Atom::Float(_), Atom::Int(_)) => (lhs, rhs.into_float()),
+            _ => (lhs, rhs),
+        };
+
+        let new_constraint = match constraint {
+            Constraint::Lt(_) => Constraint::Lt(rhs),
+            Constraint::LtE(_) => Constraint::LtE(rhs),
+            Constraint::Gt(_) => Constraint::Gt(rhs),
+            Constraint::GtE(_) => Constraint::GtE(rhs),
+            Constraint::Eq(_) => Constraint::Eq(rhs),
+            Constraint::NotEq(_) => Constraint::NotEq(rhs),
+            _ => unreachable!(),
+        };
+
+        (lhs, new_constraint)
     }
 }
 
