@@ -1,5 +1,7 @@
 /// Abstract interpreter: walks the IR and produces an environment mapping names to Values.
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ir::*;
@@ -8,7 +10,36 @@ use lattices::{Atom, ExtInt, IntLattice, NoneLattice, Value};
 const MAX_UNROLL: i64 = 10_000;
 const MAX_STEPS: usize = 10_000;
 
-pub type Env = HashMap<String, Value>;
+type ScopeRc = Rc<RefCell<HashMap<String, Value>>>;
+
+/// Execution environment: a stack of scopes (innermost local first,
+/// module globals last) plus the current function's `global` / `nonlocal`
+/// declarations. Scopes use `Rc<RefCell<…>>` so a returned closure can
+/// share mutable state with its enclosing scope across subsequent calls.
+#[derive(Clone)]
+pub struct Env {
+    stack: Vec<ScopeRc>,
+    global_names: Rc<HashSet<String>>,
+    nonlocal_names: Rc<HashSet<String>>,
+}
+
+impl Env {
+    fn module() -> Env {
+        Env {
+            stack: vec![Rc::new(RefCell::new(HashMap::new()))],
+            global_names: Rc::new(HashSet::new()),
+            nonlocal_names: Rc::new(HashSet::new()),
+        }
+    }
+
+    fn locals(&self) -> &ScopeRc {
+        &self.stack[0]
+    }
+
+    fn globals(&self) -> &ScopeRc {
+        self.stack.last().expect("env stack is never empty")
+    }
+}
 
 static FUNC_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -31,7 +62,10 @@ enum Flow {
 struct FuncDef {
     params: Params,
     body: Block,
-    closure_env: Env,
+    /// Scope chain at def-time: enclosing locals first, module globals last.
+    enclosing_stack: Vec<ScopeRc>,
+    global_names: Rc<HashSet<String>>,
+    nonlocal_names: Rc<HashSet<String>>,
 }
 
 /// Interpreter context: function registry + step budget.
@@ -55,6 +89,104 @@ impl Ctx {
         }
         self.budget -= 1;
         true
+    }
+}
+
+// ── Name resolution ─────────────────────────────────────────────────
+
+/// LEGB-ish lookup: `global` / `nonlocal` declarations override the
+/// default innermost-to-outermost walk.
+fn read_name(env: &Env, name: &str) -> Option<Value> {
+    if env.global_names.contains(name) {
+        return env.globals().borrow().get(name).cloned();
+    }
+    if env.nonlocal_names.contains(name) {
+        let n = env.stack.len();
+        if n > 2 {
+            for scope in &env.stack[1..n - 1] {
+                if let Some(v) = scope.borrow().get(name).cloned() {
+                    return Some(v);
+                }
+            }
+        }
+        panic!("no binding found for nonlocal `{name}`");
+    }
+    for scope in &env.stack {
+        if let Some(v) = scope.borrow().get(name).cloned() {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Store `value` under `name`, routing to the scope that matches the
+/// current function's `global` / `nonlocal` declaration. Default is the
+/// innermost local.
+fn write_name(env: &Env, name: &str, value: Value) {
+    if env.global_names.contains(name) {
+        env.globals()
+            .borrow_mut()
+            .insert(name.to_string(), value);
+        return;
+    }
+    if env.nonlocal_names.contains(name) {
+        let n = env.stack.len();
+        if n > 2 {
+            for scope in &env.stack[1..n - 1] {
+                if scope.borrow().contains_key(name) {
+                    scope.borrow_mut().insert(name.to_string(), value);
+                    return;
+                }
+            }
+        }
+        panic!("no binding found for nonlocal `{name}`");
+    }
+    env.locals().borrow_mut().insert(name.to_string(), value);
+}
+
+// ── Scope declaration collection ────────────────────────────────────
+
+/// Walk a function body for `global` / `nonlocal` declarations.
+/// Does not descend into nested function bodies (they have their own scope).
+fn collect_scope_decls(block: &[Spanned<Stmt>]) -> (HashSet<String>, HashSet<String>) {
+    let mut globals = HashSet::new();
+    let mut nonlocals = HashSet::new();
+    for stmt in block {
+        collect_scope_decls_stmt(&stmt.node, &mut globals, &mut nonlocals);
+    }
+    (globals, nonlocals)
+}
+
+fn collect_scope_decls_stmt(
+    stmt: &Stmt,
+    globals: &mut HashSet<String>,
+    nonlocals: &mut HashSet<String>,
+) {
+    match stmt {
+        Stmt::Global(names) => {
+            for n in names {
+                globals.insert(n.clone());
+            }
+        }
+        Stmt::Nonlocal(names) => {
+            for n in names {
+                nonlocals.insert(n.clone());
+            }
+        }
+        Stmt::If { body, orelse, .. } => {
+            for s in body {
+                collect_scope_decls_stmt(&s.node, globals, nonlocals);
+            }
+            for s in orelse {
+                collect_scope_decls_stmt(&s.node, globals, nonlocals);
+            }
+        }
+        Stmt::For { body, .. } => {
+            for s in body {
+                collect_scope_decls_stmt(&s.node, globals, nonlocals);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -97,9 +229,9 @@ fn collect_lvalue_names(lv: &LValue, names: &mut Vec<String>) {
 }
 
 /// Widen all names that could be assigned in the remaining block to top.
-fn widen_block(block: &[Spanned<Stmt>], env: &mut Env) {
+fn widen_block(block: &[Spanned<Stmt>], env: &Env) {
     for name in collect_assigned_names(block) {
-        env.insert(name, Value::top());
+        write_name(env, &name, Value::top());
     }
 }
 
@@ -111,11 +243,18 @@ pub fn interpret(
     assertions: &HashMap<usize, Vec<String>>,
 ) -> (Env, Vec<String>) {
     let line_starts = compute_line_starts(source);
-    let mut env = Env::new();
+    let env = Env::module();
     let mut ctx = Ctx::new();
     let mut failures = Vec::new();
 
-    exec_block_with_checks(block, &mut env, &mut ctx, &line_starts, assertions, &mut failures);
+    exec_block_with_checks(
+        block,
+        &env,
+        &mut ctx,
+        &line_starts,
+        assertions,
+        &mut failures,
+    );
 
     if let Some(last_stmt) = block.last() {
         let end_line = offset_to_line(&line_starts, last_stmt.span.end as usize);
@@ -131,14 +270,14 @@ pub fn interpret(
 
 fn exec_block_with_checks(
     block: &Block,
-    env: &mut Env,
+    env: &Env,
     ctx: &mut Ctx,
     line_starts: &[usize],
     assertions: &HashMap<usize, Vec<String>>,
     failures: &mut Vec<String>,
 ) {
     let mut prev_end_line = 0usize;
-    for (i, stmt) in block.iter().enumerate() {
+    for stmt in block.iter() {
         let stmt_start_line = offset_to_line(line_starts, stmt.span.start as usize);
         let stmt_end_line = offset_to_line(line_starts, stmt.span.end as usize);
 
@@ -167,7 +306,7 @@ fn exec_block_with_checks(
 
 // ── Statement execution ─────────────────────────────────────────────
 
-fn exec_stmt(stmt: &Stmt, env: &mut Env, ctx: &mut Ctx) -> Flow {
+fn exec_stmt(stmt: &Stmt, env: &Env, ctx: &mut Ctx) -> Flow {
     if !ctx.step() {
         return Flow::Exhausted;
     }
@@ -185,16 +324,40 @@ fn exec_stmt(stmt: &Stmt, env: &mut Env, ctx: &mut Ctx) -> Flow {
                 (true, false) => return exec_block(body, env, ctx),
                 (false, true) => return exec_block(orelse, env, ctx),
                 (true, true) => {
-                    let mut env_true = env.clone();
-                    let mut env_false = env.clone();
-                    let flow_true = exec_block(body, &mut env_true, ctx);
-                    let flow_false = exec_block(orelse, &mut env_false, ctx);
-                    *env = join_envs(env_true, env_false);
+                    // Snapshot every scope in the stack, run both branches
+                    // starting from that state, then join. Snapshotting the
+                    // whole stack (not just locals) ensures writes to
+                    // enclosing / global scopes via `nonlocal` / `global`
+                    // don't bleed from one branch into the other.
+                    let snapshot: Vec<HashMap<String, Value>> =
+                        env.stack.iter().map(|rc| rc.borrow().clone()).collect();
+
+                    let flow_true = exec_block(body, env, ctx);
+                    let after_true: Vec<HashMap<String, Value>> =
+                        env.stack.iter().map(|rc| rc.borrow().clone()).collect();
+
+                    for (rc, pre) in env.stack.iter().zip(snapshot.iter()) {
+                        *rc.borrow_mut() = pre.clone();
+                    }
+
+                    let flow_false = exec_block(orelse, env, ctx);
+                    let after_false: Vec<HashMap<String, Value>> =
+                        env.stack.iter().map(|rc| rc.borrow().clone()).collect();
+
+                    for ((rc, a), b) in env
+                        .stack
+                        .iter()
+                        .zip(after_true.into_iter())
+                        .zip(after_false)
+                    {
+                        *rc.borrow_mut() = join_maps(a, b);
+                    }
+
                     match (&flow_true, &flow_false) {
                         (Flow::Break, Flow::Break) => return Flow::Break,
                         (Flow::Continue, Flow::Continue) => return Flow::Continue,
                         (Flow::Return(a), Flow::Return(b)) => {
-                            return Flow::Return(a.clone().join(b.clone()))
+                            return Flow::Return(a.clone().join(b.clone()));
                         }
                         (Flow::Exhausted, _) | (_, Flow::Exhausted) => return Flow::Exhausted,
                         _ => {}
@@ -209,14 +372,17 @@ fn exec_stmt(stmt: &Stmt, env: &mut Env, ctx: &mut Ctx) -> Flow {
         Stmt::FuncDef { name, params, body } => {
             let id = fresh_func_id();
             let func_val = Value::func(id);
-            // Insert into env first so the closure captures itself (for recursion)
-            env.insert(name.clone(), func_val);
+            // Bind the name first so recursive references resolve to self.
+            write_name(env, name, func_val);
+            let (gn, nn) = collect_scope_decls(body);
             ctx.funcs.insert(
                 id,
                 FuncDef {
                     params: params.clone(),
                     body: body.clone(),
-                    closure_env: env.clone(),
+                    enclosing_stack: env.stack.clone(),
+                    global_names: Rc::new(gn),
+                    nonlocal_names: Rc::new(nn),
                 },
             );
         }
@@ -236,9 +402,9 @@ fn exec_stmt(stmt: &Stmt, env: &mut Env, ctx: &mut Ctx) -> Flow {
                 eprintln!("assertion failed");
             }
         }
-        Stmt::Global(_) | Stmt::Nonlocal(_) => {
-            panic!("global/nonlocal not yet supported");
-        }
+        // Declarations: collected at function def-time (see
+        // `collect_scope_decls`). No runtime effect here.
+        Stmt::Global(_) | Stmt::Nonlocal(_) => {}
         Stmt::Break => return Flow::Break,
         Stmt::Continue => return Flow::Continue,
         Stmt::Pass => {}
@@ -246,7 +412,7 @@ fn exec_stmt(stmt: &Stmt, env: &mut Env, ctx: &mut Ctx) -> Flow {
     Flow::Normal
 }
 
-fn exec_block(block: &Block, env: &mut Env, ctx: &mut Ctx) -> Flow {
+fn exec_block(block: &Block, env: &Env, ctx: &mut Ctx) -> Flow {
     for (i, stmt) in block.iter().enumerate() {
         let flow = exec_stmt(&stmt.node, env, ctx);
         match flow {
@@ -263,13 +429,7 @@ fn exec_block(block: &Block, env: &mut Env, ctx: &mut Ctx) -> Flow {
 
 // ── For loop execution ──────────────────────────────────────────────
 
-fn exec_for(
-    target: &LValue,
-    iter_expr: &Expr,
-    body: &Block,
-    env: &mut Env,
-    ctx: &mut Ctx,
-) -> Flow {
+fn exec_for(target: &LValue, iter_expr: &Expr, body: &Block, env: &Env, ctx: &mut Ctx) -> Flow {
     let saved_budget = ctx.budget;
     ctx.budget = MAX_STEPS;
 
@@ -280,7 +440,10 @@ fn exec_for(
             match exec_block(body, env, ctx) {
                 Flow::Break => break,
                 Flow::Continue => continue,
-                Flow::Return(v) => { flow = Flow::Return(v); break; }
+                Flow::Return(v) => {
+                    flow = Flow::Return(v);
+                    break;
+                }
                 Flow::Normal => {}
                 Flow::Exhausted => {
                     // Budget ran out mid-loop — widen everything the body could touch
@@ -402,9 +565,11 @@ fn eval_call(func_expr: &Expr, args: &[CallArg], env: &Env, ctx: &mut Ctx) -> Va
         Some(ids) => {
             let mut result: Option<Value> = None;
             for id in ids {
-                let fdef = ctx.funcs.get(&id).unwrap_or_else(|| {
-                    panic!("function id {id} not found in registry")
-                }).clone();
+                let fdef = ctx
+                    .funcs
+                    .get(&id)
+                    .unwrap_or_else(|| panic!("function id {id} not found in registry"))
+                    .clone();
                 let val = call_user_func(&fdef, args, env, ctx);
                 result = Some(match result {
                     Some(prev) => prev.join(val),
@@ -417,12 +582,18 @@ fn eval_call(func_expr: &Expr, args: &[CallArg], env: &Env, ctx: &mut Ctx) -> Va
 }
 
 fn call_user_func(fdef: &FuncDef, args: &[CallArg], caller_env: &Env, ctx: &mut Ctx) -> Value {
-    // Start from closure env, then add any names from caller that the closure doesn't have
-    // (approximates Python's late binding for globals/nonlocals)
-    let mut local_env = fdef.closure_env.clone();
-    for (k, v) in caller_env {
-        local_env.entry(k.clone()).or_insert_with(|| v.clone());
-    }
+    // Fresh local scope on top of the captured enclosing chain.
+    let local_scope: ScopeRc = Rc::new(RefCell::new(HashMap::new()));
+    let mut new_stack = Vec::with_capacity(fdef.enclosing_stack.len() + 1);
+    new_stack.push(local_scope);
+    new_stack.extend(fdef.enclosing_stack.iter().cloned());
+
+    let callee_env = Env {
+        stack: new_stack,
+        global_names: fdef.global_names.clone(),
+        nonlocal_names: fdef.nonlocal_names.clone(),
+    };
+
     let params = &fdef.params.params;
 
     let mut positional_values = Vec::new();
@@ -448,11 +619,15 @@ fn call_user_func(fdef: &FuncDef, args: &[CallArg], caller_env: &Env, ctx: &mut 
             eprintln!("warning: missing argument `{}`", param.name);
             Value::top()
         };
-        local_env.insert(param.name.clone(), val);
+        // Parameters always bind in the fresh local scope.
+        callee_env
+            .locals()
+            .borrow_mut()
+            .insert(param.name.clone(), val);
     }
 
     // Budget is inherited from caller — recursive calls share the budget
-    match exec_block(&fdef.body, &mut local_env, ctx) {
+    match exec_block(&fdef.body, &callee_env, ctx) {
         Flow::Return(v) => v,
         Flow::Exhausted => Value::top(),
         _ => Value::none(),
@@ -470,10 +645,12 @@ fn eval_expr(expr: &Expr, env: &Env, ctx: &mut Ctx) -> Value {
             Literal::Str(_) => Value::top(),
             Literal::None => Value::none(),
         },
-        Expr::Name(name) => env.get(name).cloned().unwrap_or_else(|| {
-            eprintln!("warning: undefined variable `{name}`");
-            Value::top()
-        }).strip_unbound(),
+        Expr::Name(name) => read_name(env, name)
+            .unwrap_or_else(|| {
+                eprintln!("warning: undefined variable `{name}`");
+                Value::top()
+            })
+            .strip_unbound(),
         Expr::BinOp { lhs, op, rhs } => {
             let l = eval_expr(lhs, env, ctx);
             let r = eval_expr(rhs, env, ctx);
@@ -502,12 +679,10 @@ fn eval_expr(expr: &Expr, env: &Env, ctx: &mut Ctx) -> Value {
             let val = eval_expr(operand, env, ctx);
             match op {
                 UnaryOp::Neg => val.negate(),
-                UnaryOp::Not => Value::from_atoms(vec![
-                    Atom::Bool(lattices::BoolLattice {
-                        is_true: val.is_falsy(),
-                        is_false: val.is_truthy(),
-                    }),
-                ]),
+                UnaryOp::Not => Value::from_atoms(vec![Atom::Bool(lattices::BoolLattice {
+                    is_true: val.is_falsy(),
+                    is_false: val.is_truthy(),
+                })]),
             }
         }
         Expr::Call { func, args } => eval_call(func, args, env, ctx),
@@ -529,11 +704,9 @@ fn eval_expr(expr: &Expr, env: &Env, ctx: &mut Ctx) -> Value {
     }
 }
 
-fn assign_lvalue(target: &LValue, val: Value, env: &mut Env) {
+fn assign_lvalue(target: &LValue, val: Value, env: &Env) {
     match target {
-        LValue::Name(name) => {
-            env.insert(name.clone(), val);
-        }
+        LValue::Name(name) => write_name(env, name, val),
         LValue::Tuple(targets) => {
             for t in targets {
                 assign_lvalue(t, Value::top(), env);
@@ -543,8 +716,8 @@ fn assign_lvalue(target: &LValue, val: Value, env: &mut Env) {
     }
 }
 
-fn join_envs(a: Env, b: Env) -> Env {
-    let mut result = Env::new();
+fn join_maps(a: HashMap<String, Value>, b: HashMap<String, Value>) -> HashMap<String, Value> {
+    let mut result = HashMap::new();
     for (key, val_a) in &a {
         let val_b = b.get(key).cloned().unwrap_or_else(Value::unbound);
         result.insert(key.clone(), val_a.clone().join(val_b));
@@ -560,12 +733,18 @@ fn join_envs(a: Env, b: Env) -> Env {
 // ── Assertion checking ──────────────────────────────────────────────
 
 fn check_assertions(env: &Env, assertions: &[String], line: usize, failures: &mut Vec<String>) {
+    let scope = env.globals().borrow();
     for assertion in assertions {
-        check_single_assertion(env, assertion, line, failures);
+        check_single_assertion(&scope, assertion, line, failures);
     }
 }
 
-fn check_single_assertion(env: &Env, assertion: &str, line: usize, failures: &mut Vec<String>) {
+fn check_single_assertion(
+    env: &HashMap<String, Value>,
+    assertion: &str,
+    line: usize,
+    failures: &mut Vec<String>,
+) {
     let parts: Vec<&str> = assertion.splitn(2, "==").collect();
     if parts.len() != 2 {
         failures.push(format!("line {line}: cannot parse assertion `{assertion}`"));
@@ -775,9 +954,7 @@ pub fn parse_assertions(source: &str) -> HashMap<usize, Vec<String>> {
         if let Some(idx) = line.find("#!") {
             let before = line[..idx].trim();
             if !before.is_empty() {
-                panic!(
-                    "line {line_num}: `#!` assertion must be on its own line, not after code"
-                );
+                panic!("line {line_num}: `#!` assertion must be on its own line, not after code");
             }
             let assertion_text = line[idx + 2..].trim();
             let parts: Vec<String> = assertion_text

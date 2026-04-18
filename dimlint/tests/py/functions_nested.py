@@ -56,4 +56,4 @@ def level1(p):
 f3 = level1(2)
 f4 = f3(3)
 res = f4(4)
-#! res == int[16]
+#! res == int[18]
